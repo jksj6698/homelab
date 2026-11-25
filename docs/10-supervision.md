@@ -2,73 +2,120 @@
 
 [← Sommaire](../README.md)
 
-Deux outils, deux questions :
+Cinq couches, toutes centralisées sur la plateforme, et une règle : **une alerte = une action à faire**, avec son
+runbook en lien. Une alerte qui ne demande rien est supprimée.
 
-- **Prometheus** répond à « est-ce que tout tourne ? » : machines, services, mises à jour, sites vus de l'extérieur.
-- **Wazuh** répond à « est-ce que quelqu'un fait quelque chose d'anormal ? » : intégrité des fichiers, journaux,
-  vulnérabilités.
-
-Les deux envoient leurs alertes par mail, à travers le relais interne.
-
-## Prometheus, Alertmanager, Grafana
+| Couche | Outils | Ce qu'elle voit |
+|---|---|---|
+| Métriques | VictoriaMetrics, vmalert, Alertmanager | santé des machines et des conteneurs, hyperviseurs, sondes externes, consommation électrique, mises à jour, dérive |
+| Journaux | Loki, Grafana Alloy | journaux de toutes les machines et de tous les conteneurs |
+| SIEM | Wazuh | intégrité des fichiers, vulnérabilités du système, règles d'attaque, corrélation |
+| Réseau | Suricata, CrowdSec | attaques sur le fil, bannissements partagés |
+| Applications | WAF, journaux des sites | ce qui se passe dans les micro-VM, que l'hôte ne voit pas |
 
 ```mermaid
 flowchart LR
-    subgraph MON["Machine de supervision"]
-        P["Prometheus"]
-        BB["blackbox_exporter"]
+    subgraph M["Sur les machines"]
+        NE["exporters"]
+        AL["Alloy"]
+        AW["agent Wazuh"]
+        AC["agent CrowdSec"]
+    end
+    subgraph PLAT["Plateforme"]
+        VM["VictoriaMetrics<br/>vmalert"]
+        LK["Loki"]
+        WZ["Wazuh"]
         AM["Alertmanager"]
         GF["Grafana"]
     end
-    NE["Les machines<br/>hyperviseurs et pare-feu compris<br/>node_exporter<br/>et métriques du kit de mises à jour"]
-    TUN{{"Pare-feu<br/>tunnel VPN dédié"}}
-    SITES(["Sites en production<br/>vus de l'extérieur"])
-    RELAIS["Relais mail"]
-    MAIL(["Mail d'alerte"])
+    FW{{"Pare-feu central<br/>API CrowdSec, Suricata"}}
+    IA["IA d'exploitation"]
+    YOU(["Administrateur<br/>mail et ntfy"])
 
-    P -- "relève" --> NE
-    P -- "sonde" --> BB
-    BB -- "HTTPS" --> TUN --> SITES
-    P -- "alertes" --> AM
-    AM --> RELAIS --> MAIL
-    GF -- "requêtes" --> P
+    VM -- "relève" --> NE
+    AL --> LK
+    AW --> WZ
+    AC -- "signalements" --> FW
+    VM --> AM
+    WZ --> AM
+    AM == "critiques, en direct" ==> YOU
+    AM -- "le reste" --> IA -- "digest" --> YOU
+    GF -- "requêtes" --> VM
+    GF -- "requêtes" --> LK
 ```
 
-- **node_exporter sur les machines**, hyperviseurs et pare-feu compris, ouvert à la supervision. Les cibles sont
-  rangées dans un fichier par machine : en ajouter une ne demande pas de toucher à la configuration principale.
-- **Métriques du kit de mises à jour** : les machines publient leurs correctifs en attente, leur besoin de
-  redémarrage, l'état de leur tunnel Teleport et de leurs agents de sécurité (voir [mises à jour](09-mises-a-jour.md)).
-- **Sondes externes réelles** : blackbox_exporter interroge les sites en production à leur adresse publique, à travers
-  un tunnel VPN dédié. Le pare-feu n'y envoie, par routage par politique, que ce flux précis : la sonde voit les sites
-  comme un visiteur, sans que la supervision ait un accès internet général.
-- **Grafana** : une vue d'ensemble (hyperviseurs et pare-feu, serveurs, sites en production, aperçus, sécurité) et un
-  tableau des mises à jour.
+## Les métriques
 
-## Alertes
+- **VictoriaMetrics**, compatible Prometheus et bien plus sobre en mémoire. Les cibles sont rangées dans le dépôt
+  infra, une par machine.
+- **Exporters sur toutes les machines**, hyperviseurs et pare-feu compris, plus l'état des hyperviseurs, des mises à
+  jour, des tunnels Teleport et des agents de sécurité.
+- **Les watts mesurés** : des prises pilotables en local, sans cloud, remontent la consommation de chaque machine.
 
-| Famille | Exemples |
-|---|---|
-| Disponibilité | site injoignable de l'extérieur, tunnel de sonde coupé, machine injoignable |
-| Accès | machine plus joignable par Teleport, redémarrage qui la rendrait injoignable |
-| Intrusion | fichier-piège lu sur une machine exposée |
-| Agents | Teleport, Wazuh ou CrowdSec arrêté |
-| Mises à jour système | correctifs de sécurité en attente trop longtemps, redémarrage en attente, passage en échec ou absent |
-| Mises à jour des conteneurs | retour arrière effectué ou en échec, passage absent |
-| Frein à main | mises à jour suspendues depuis trop longtemps |
+## Les journaux
 
-Une alerte qui dure est rappelée selon sa gravité : souvent si elle est critique, une fois par jour pour un
-avertissement, rarement pour une information. Les nouvelles versions majeures d'images font l'objet d'un seul mail
-récapitulatif par mois.
+Alloy collecte les journaux de toutes les machines et de tous les conteneurs vers Loki, consultables dans Grafana à
+côté des métriques. Les journaux d'audit de Teleport et les refus du pare-feu y arrivent aussi.
 
 ## Wazuh
 
-Un serveur Wazuh et ses agents :
-
-- **Intégrité des fichiers sensibles en temps réel** : toute modification déclenche une alerte envoyée par mail ; le
-  contenu des fichiers n'est pas recopié dans les alertes, puisque certains contiennent des clés.
+- **Intégrité des fichiers sensibles en temps réel** : le contenu des fichiers n'est pas recopié dans les alertes,
+  puisque certains contiennent des clés.
 - **Détection des vulnérabilités** : les paquets de chaque machine sont comparés aux bases de CVE.
-- **Journaux** des machines collectés et corrélés.
+- **Corrélation** : règles d'attaque, refus inattendus du pare-feu, fichiers-pièges lus.
+- **Un composant qui voit tout, donc bridé** : commandes à distance coupées sur les agents, réponse active désactivée
+  hors façade.
 
-## Hyperviseurs
+## Alertes
 
-Les hyperviseurs envoient leurs propres notifications (sauvegardes, erreurs) par le même relais mail.
+- **Chaque règle porte un lien vers son runbook**, dans le dépôt infra.
+- **Les alertes critiques partent en direct** vers l'administrateur (mail et ntfy auto-hébergé) **et** vers l'IA
+  d'exploitation. L'IA ne retarde jamais une critique, et ne peut pas la faire taire.
+- **Les autres passent par l'IA**, qui les regroupe et les résume en digest (voir
+  [IA d'exploitation](12-ia-exploitation.md)).
+- **Des réparations choisies d'avance** : une alerte précise déclenche une réparation écrite à l'avance, sans risque,
+  limitée en nombre et journalisée. Un service planté est relancé trois fois au plus, puis on alerte ; une sauvegarde
+  ratée est retentée une fois ; un disque trop rempli voit ses caches et ses vieilles images nettoyés.
+
+| Famille | Exemples |
+|---|---|
+| Disponibilité | site injoignable de l'extérieur, machine injoignable, signal de vie manquant |
+| Accès | machine plus joignable par Teleport, redémarrage qui la rendrait injoignable |
+| Intrusion | fichier-piège lu, flux refusé inattendu, volume sortant anormal |
+| Chaîne d'approvisionnement | image sans signature valide, vulnérabilité critique dans une image en service |
+| Mises à jour | correctifs en attente trop longtemps, retour arrière, porte de santé rouge |
+| Dérive | écart entre le réel et le déclaré |
+| Sauvegardes | sauvegarde ou exercice de restauration en échec |
+
+## Les tableaux de bord
+
+Grafana porte les **tableaux d'objectifs** : disponibilité et latence des sites, taux d'erreur, état des anneaux,
+dérive, watts, et une ligne par promesse du [tableau des preuves](13-resilience.md#les-preuves).
+
+## La supervision externe
+
+Toute la supervision vit à la maison : si la maison perd le courant ou internet, plus rien n'alerte. Une sonde tourne
+donc **ailleurs**, sur le second VPS, chez l'autre hébergeur, avec un seul outil et **aucun accès entrant** vers l'infra.
+
+```mermaid
+flowchart LR
+    subgraph EXT["Second VPS"]
+        PROBE["Sonde externe"]
+    end
+    SITES(["Sites et entrée<br/>vus d'internet"])
+    AM["Alertmanager<br/>à la maison"]
+    BAK["Dernière sauvegarde<br/>réussie"]
+    YOU(["Administrateur"])
+    SITE2["Second site"]
+
+    PROBE -- "HTTPS" --> SITES
+    AM -. "signal de vie<br/>chaque minute" .-> PROBE
+    BAK -. "signal de vie" .-> PROBE
+    PROBE == "si un signal s'arrête,<br/>par un canal hors maison" ==> YOU
+    SITE2 -- "surveille" --> PROBE
+```
+
+- **Elle teste les sites et l'entrée depuis internet**, et mesure la disponibilité réellement observée.
+- **Elle attend deux signaux de vie** : celui d'Alertmanager, et celui de la dernière sauvegarde réussie. Si l'un
+  s'arrête, c'est elle qui prévient, par un canal qui ne passe pas par la maison.
+- **Le second site surveille la sonde** à son tour.

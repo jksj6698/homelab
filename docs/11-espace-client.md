@@ -47,11 +47,12 @@ l'application ni la redéployer. Sans attribut reconnu, la réponse est un refus
 
 ## L'application
 
-- **Binaire Go statique**, sans dépendance externe, sur une machine dédiée de la zone exposée, séparée des sites.
+- **Binaire Go statique**, sans dépendance externe, dans sa propre VM du cœur, séparée des sites clients et des autres
+  services.
 - **Confinement systemd** : compte dédié, système de fichiers en lecture seule, aucun privilège, adresses réseau
   joignables listées une à une, mémoire et nombre de tâches plafonnés.
-- **Secret par fichier** : le secret OpenID est fourni par systemd sous forme de fichier. S'il arrive par une variable
-  d'environnement, l'application refuse de démarrer.
+- **Secret par fichier** : le secret OpenID vient du coffre à secrets et est fourni par systemd sous forme de fichier.
+  S'il arrive par une variable d'environnement, l'application refuse de démarrer.
 - **Tests d'attaque automatisés**, qui rejouent par exemple un jeton falsifié ou un algorithme de signature affaibli.
 
 ## Publication du contenu
@@ -78,16 +79,20 @@ sequenceDiagram
 
 - **Contenu structuré** : le client remplit des formulaires (textes, listes, images), jamais du HTML. Le site affiche
   ces données avec ses propres composants, qui échappent le texte par défaut.
-- **Canal interne dédié** : la tâche qui récupère les modifications tourne sur la machine de build. Le canal est en TLS
-  mutuel, avec deux autorités de certification à usage unique dont les clés ont été détruites après signature, plus un
-  jeton. Sur la machine de build, seul le compte temporaire de cette tâche peut joindre ce port : les conteneurs de la
-  CI ne le peuvent pas.
+- **Canal interne dédié** : la tâche qui récupère les modifications tourne à l'intérieur, jamais dans un conteneur de
+  la CI. Le canal est en TLS mutuel, avec deux autorités de certification à usage unique dont les clés ont été détruites
+  après signature, plus un jeton. Seul le compte de cette tâche peut joindre ce port.
 - **Serrure de la forge** : le compte de contenu ne peut écrire que les fichiers de contenu du dépôt concerné, et sur
   aucun autre dépôt.
 - **Double contrôle** : la pipeline refait la vérification de son côté. Une poussée du compte de contenu qui touche
   autre chose est refusée.
 - **Même chemin que le reste** : l'aperçu et la mise en production passent par la [pipeline](06-ci-cd.md) habituelle,
-  avec la liste d'autorisation, la version exacte et le retour arrière automatique.
+  avec la liste d'autorisation, les scans, la signature, la version exacte et le retour arrière automatique.
 
 Dans le pire des cas, un attaquant qui prendrait la main sur l'espace client ne pourrait faire publier que du contenu,
 dans les formats autorisés : jamais de code, et aucun accès aux autres dépôts.
+
+## Pendant une panne de la maison
+
+Si la maison entière tombe, les sites statiques restent servis depuis le second site, mais **l'espace client ferme** et
+affiche une page de maintenance : aucune donnée client ne vit hors de la maison (voir [résilience](13-resilience.md)).

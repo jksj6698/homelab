@@ -2,45 +2,62 @@
 
 [← Sommaire](../README.md)
 
-Par défaut, les machines n'ont pas d'accès direct à internet. **Un dépôt local** leur fournit tout ce dont elles ont
-besoin : paquets, fichiers et images de conteneurs. C'est la seule machine qui va chercher ces éléments à l'extérieur.
+Les machines n'ont pas d'accès direct à internet. Elles trouvent ce dont elles ont besoin à deux endroits :
+
+- **le registre**, sur un Raspberry Pi dédié : images de conteneurs signées, cache des paquets, fichiers vérifiés ;
+- **le proxy de sortie**, pour le peu qui doit vraiment sortir, en liste blanche par classe de machine.
 
 ```mermaid
 flowchart LR
     M["Machines<br/>et hyperviseurs"]
-    subgraph R["Dépôt local"]
-        ACNG["Cache APT<br/>apt-cacher-ng"]
+    subgraph R["Registre · Raspberry Pi"]
+        ACNG["Cache de paquets"]
         REL["Relais de fichiers<br/>vérifiés par empreinte"]
-        ZM["Miroirs d'images<br/>Zot"]
-        ZI["Registre interne<br/>Zot"]
+        ZM["Miroirs d'images"]
+        ZI["Registre interne zot<br/>images signées, SBOM, scan CVE"]
     end
+    PX{{"Proxy de sortie<br/>liste blanche par classe"}}
     NET(("Internet"))
-    B["Serveur de build"]
+    B["Runners CI"]
 
     M -- "APT" --> ACNG
-    M -- "agents, binaires,<br/>kit de mises à jour" --> REL
-    M -- "docker pull" --> ZM
-    M -- "images maison" --> ZI
-    B -- "publie les images" --> ZI
-    ACNG --> NET
-    ZM --> NET
-    REL -. "téléchargés et vérifiés<br/>avant publication" .-> NET
+    M -- "agents, binaires" --> REL
+    M -- "images tierces" --> ZM
+    M -- "images maison,<br/>signature vérifiée" --> ZI
+    B -- "publie les images signées" --> ZI
+    ACNG --> PX
+    ZM --> PX
+    REL -. "téléchargés et vérifiés<br/>avant publication" .-> PX
+    PX --> NET
 ```
 
 | Service | Rôle |
 |---|---|
-| Cache APT | Tous les paquets Debian, Ubuntu et Proxmox de l'infra. Les dépôts tiers en HTTPS sont servis par des « remaps » : la machine parle au cache, qui va chercher en HTTPS. Les signatures APT restent vérifiées sur chaque machine. |
-| Relais de fichiers | Agents de sécurité, binaires, kit de mises à jour, modèles de conteneurs. Chaque fichier est publié avec son empreinte ; seules les machines d'une liste d'adresses y ont accès. |
-| Miroirs d'images | Docker Hub, quay.io, ghcr.io et registry.k8s.io, en cache local. |
-| Registre interne | Images maison durcies et images construites par la CI. |
+| Cache de paquets | tous les paquets Debian et Proxmox de l'infra ; les signatures APT restent vérifiées sur chaque machine |
+| Relais de fichiers | agents de sécurité, binaires, modèles ; chaque fichier est publié avec son empreinte |
+| Miroirs d'images | les grands registres publics, en cache local |
+| Registre interne (zot) | images construites par la CI, avec leur signature et leur SBOM rangés à côté ; scan des CVE intégré |
+
+## Le registre
+
+- **zot** garde les signatures cosign et les SBOM à côté des images, et **scanne lui-même les vulnérabilités**, avec
+  une base mise à jour par le proxy de sortie.
+- **Sur SSD**, jamais sur carte SD : c'est de l'état.
+- **Point de panne assumé** : s'il tombe, les déploiements s'arrêtent, mais ce qui tourne continue.
+
+## Le proxy de sortie
+
+- **Une liste blanche par classe de machine** : un hyperviseur, une machine de la plateforme ou un runner CI n'ont pas
+  les mêmes destinations.
+- **Tout le reste est refusé et journalisé**, et les refus inattendus remontent au SIEM.
+- **Une alerte de volume sortant** surveille l'exfiltration.
 
 ## Vérifier, toujours
 
 - **Tout ce qui ne vient pas d'APT est vérifié par empreinte** avant d'être publié, puis à nouveau sur la machine qui
   l'installe.
 - **Une release tierce est comparée à la somme publiée par l'éditeur**, jamais choisie sur son seul nom de fichier.
-- **Les images maison** (nginx, Traefik, pare-feu web) sont reconstruites sur place, à partir de sources vérifiées :
-  empreinte, et signature quand l'éditeur en publie une.
+- **Une image n'est déployée que si sa signature est valide** (voir [CI/CD](06-ci-cd.md)).
 
-Un exemple de ce que ce modèle rattrape : un cache APT qui avait rangé des paquets sous le nom d'autres paquets. Les
-signatures ont refusé les fichiers, rien de faux n'a été installé.
+Un exemple de ce que ce modèle rattrape : un cache de paquets qui avait rangé des paquets sous le nom d'autres paquets.
+Les signatures ont refusé les fichiers, rien de faux n'a été installé.
