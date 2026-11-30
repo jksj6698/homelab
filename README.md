@@ -4,8 +4,9 @@ Un homelab devenu une petite plateforme d'hébergement : il fait tourner des sit
 posture de sécurité et d'exploitation inspirée des infrastructures d'entreprise, sur quelques mini-PC et
 Raspberry Pi.
 
-Ce dépôt décrit **l'architecture et les mécanismes**. Il ne contient volontairement ni adresse, ni nom de machine ou de
-domaine, ni version, ni horaire, ni état détaillé : de quoi comprendre l'approche, rien qui aiderait à attaquer.
+Ce dépôt décrit **l'architecture retenue et ses mécanismes** ; elle se construit étape par étape. Il ne contient
+volontairement ni adresse, ni nom de machine ou de domaine, ni version, ni horaire, ni état détaillé : de quoi
+comprendre l'approche, rien qui aiderait à attaquer.
 
 Les schémas sont écrits en [Mermaid](https://mermaid.js.org/) : GitHub les affiche directement.
 
@@ -13,35 +14,34 @@ Les schémas sont écrits en [Mermaid](https://mermaid.js.org/) : GitHub les aff
 
 Le petit matériel ne gagne pas en puissance brute. Il gagne par la conception :
 
-- **L'isolation suit l'exposition.** Plus un composant est exposé, plus sa frontière est dure : micro-VM pour les sites
-  clients, une VM par service sensible, des conteneurs dans des VM pour l'interne. Aucun conteneur ne partage le noyau
-  d'un hyperviseur.
-- **Aucun hôte ne fait confiance à un autre.** Chaque niveau de confiance a sa machine physique, sans cluster ni clé
-  partagée entre eux.
-- **Tout l'état est dans git, signé.** Une machine n'applique que des commits et des images signés ; la reconstruire,
-  c'est réappliquer.
-- **Rien de manuel en production.** Une correction à la main est une dérive : elle est détectée et signalée.
-- **L'IA conseille, elle ne décide pas.** Un modèle local trie les alertes ; il ne peut ni agir sur l'infra ni faire
-  taire une alerte critique.
-- **Dormir par défaut.** La puissance de calcul en plus ne s'allume que quand elle sert.
-- **Prouver plutôt qu'affirmer.** Chaque promesse a sa mesure : restauration, reconstruction, bascule, consommation.
+- **Rien ne part en production sans une clé matérielle.** Chaque changement est relu puis signé sur un poste dédié ;
+  les machines refusent tout ce qui n'est pas signé.
+- **Celui qui applique vérifie.** Chaque machine tire elle-même sa configuration signée ; aucun automate n'a les droits
+  partout.
+- **Le code non fiable vit à part.** Ce qui vient d'internet ou d'un aperçu tourne dans une zone qui ne joint jamais le
+  cœur.
+- **Une façon de déployer par couche** : GitOps dans le cluster, tirage signé sur les VM, infra as code pour créer les
+  VM, la main et une fiche pour le niveau 0.
+- **L'IA conseille, elle ne décide pas.** Un modèle local explique les alertes ; il ne peut ni agir sur l'infra ni faire
+  taire une alerte.
+- **Prouver plutôt qu'affirmer.** Chaque promesse a son exercice : coupure de courant, restauration, reprise complète.
 
 ## En bref
 
-- **Quatre étages physiques** derrière un pare-feu central : la façade exposée, le cœur (identité, secrets, forge,
-  bases), la plateforme (observation et outils internes) et le coffre des sauvegardes.
-- **Aucun port ouvert à la maison** : le public arrive par deux petits VPS qui ne déchiffrent rien et relaient le
-  trafic par des tunnels ouverts de l'intérieur.
-- **Sites clients en micro-VM Kata**, chacune avec son propre noyau, derrière un reverse proxy avec WAF.
-- **Administration par Teleport** en haute disponibilité, seule porte d'entrée, avec certificats courts et sessions
-  enregistrées.
-- **Identité des clients** : un fournisseur unique (OpenID), clés d'accès (passkeys), session liée au réseau du client.
-- **Secrets dans OpenBao** : identifiants de base de données dynamiques, certificats internes de quelques jours.
-- **Chaîne d'approvisionnement signée** : build éphémère, scans, SBOM, signature cosign, vérification au déploiement.
-- **GitOps et anneaux** : les machines tirent leur état d'étiquettes git signées, avec portes de santé et retour arrière.
-- **Observabilité en cinq couches**, supervision externe hors de la maison, et une IA d'exploitation locale.
-- **Sauvegardes 3-2-1** : coffre sans droit d'effacement, copie hors site tirée, copie hors ligne, restauration testée
-  chaque semaine.
+- **Un cluster Kubernetes immuable** (Talos) sur trois Raspberry Pi, pour l'entrée et les sites : aucun shell, aucun
+  SSH, chaque nœud se réinstalle depuis git.
+- **Aucun port ouvert à la maison** : un petit VPS relaie le trafic sans le déchiffrer, par un tunnel ouvert de
+  l'intérieur ; un second VPS surveille de l'extérieur et garde une copie statique des sites.
+- **Des étages par niveau de confiance** : portail client, cœur (dépôt de production, coffre de mots de passe,
+  certificats, runner de confiance), exploitation, usine de construction, zone non fiable, coffre des sauvegardes.
+- **Une chaîne de changement signée de bout en bout** : relecture complète, signature par clé matérielle, construction
+  sans réseau, deux signatures exigées à l'admission.
+- **Administration par Teleport**, seule porte d'entrée, depuis un seul poste, avec clé matérielle à chaque session.
+- **Secrets chiffrés dans git** (SOPS et age) ; aucun secret en clair sur un poste ou dans un dépôt.
+- **Détection en couches** : Wazuh, Falco, Suricata, CrowdSec, audit de Kubernetes, jetons pièges, surveillance
+  externe.
+- **Sauvegardes 3-2-1** : coffre sans droit d'effacement, copie hors site tirée, copie hors ligne, restaurations
+  essayées.
 
 ## Sommaire
 
@@ -49,34 +49,32 @@ Le petit matériel ne gagne pas en puissance brute. Il gagne par la conception :
 |---|---|
 | [Architecture](docs/01-architecture.md) | Les étages, ce qui tourne où, et les principes qui les tiennent |
 | [Réseau](docs/02-reseau.md) | Entrée par VPS, zones, matrice des flux, sortie filtrée |
-| [Accès d'administration](docs/03-acces.md) | Teleport en haute disponibilité, accès à distance, voie de secours |
-| [Sécurité](docs/04-securite.md) | Isolation, défense en profondeur, identité, secrets, leurres |
-| [Approvisionnement](docs/05-approvisionnement.md) | Registre et cache de paquets, sortie internet en liste blanche |
-| [CI/CD](docs/06-ci-cd.md) | Builds éphémères, images scannées et signées, trois branches, trois destinations |
-| [Sauvegardes](docs/07-sauvegardes.md) | Le coffre, les bases à la minute, le hors-site tiré et la copie hors ligne |
-| [Certificats](docs/08-certificats.md) | Certificats publics et PKI interne de courte durée |
-| [Mises à jour](docs/09-mises-a-jour.md) | GitOps, anneaux par étiquettes signées, dérive, retour arrière |
-| [Supervision](docs/10-supervision.md) | Cinq couches d'observation, alertes avec runbook, sonde externe |
-| [Espace client](docs/11-espace-client.md) | Connexion déléguée, droits par groupe, publication du contenu sans accès à la forge |
-| [IA d'exploitation](docs/12-ia-exploitation.md) | Colibri : tri et résumé des alertes, sans aucun pouvoir d'agir |
-| [Résilience et preuves](docs/13-resilience.md) | Pannes couvertes, pool élastique, tests de chaos, tableau des preuves |
+| [Accès d'administration](docs/03-acces.md) | Teleport, poste unique, niveau 0, voie de secours |
+| [Sécurité](docs/04-securite.md) | Isolation, admission, défense en profondeur, secrets, leurres |
+| [Approvisionnement](docs/05-approvisionnement.md) | Registre, cache de paquets, miroir git, sortie en liste blanche |
+| [Chaîne de changement](docs/06-ci-cd.md) | Écrire, relire et signer, construire, autoriser, appliquer, admettre |
+| [Sauvegardes](docs/07-sauvegardes.md) | Le coffre, le hors-site tiré, la copie hors ligne, ce qui est sauvé à part |
+| [Certificats](docs/08-certificats.md) | Certificats publics sans identifiants dans le cluster, relais de signature |
+| [Mises à jour](docs/09-mises-a-jour.md) | Tirage signé, anneaux, anti-retour, dérive, budget d'entretien |
+| [Supervision](docs/10-supervision.md) | Alertes graduées, actions sûres, surveillance externe |
+| [Espace client](docs/11-espace-client.md) | Portail isolé, passkeys, publication du contenu sans accès au code |
+| [IA d'exploitation](docs/12-ia-exploitation.md) | Colibri : explique les alertes, sans aucun pouvoir d'agir |
+| [Résilience et preuves](docs/13-resilience.md) | Pannes couvertes, relève, exercices, portes de validation |
 
 ## Briques
 
 | Domaine | Outils |
 |---|---|
+| Cluster | Talos Linux, Kubernetes, Cilium (proxy L7), Flux, Kyverno, Falco |
 | Virtualisation | Proxmox VE, Proxmox Backup Server, ZFS |
-| Isolation des sites | Kata Containers (Cloud Hypervisor) |
 | Réseau et périmètre | OPNsense, Suricata, CrowdSec, Unbound, WireGuard, HAProxy |
-| Accès | Teleport (édition Community, haute disponibilité sur etcd), Netbird auto-hébergé |
-| Identité et secrets | Authentik (OpenID, passkeys), OpenBao |
-| Web | Traefik, Coraza et OWASP CRS |
-| Infra as code | OpenTofu, Ansible, étiquettes git signées |
-| Chaîne d'approvisionnement | Gitea, BuildKit sans root, Trivy, cosign, zot |
-| Observabilité | VictoriaMetrics, vmalert, Alertmanager, Grafana, Loki, Alloy, Wazuh |
-| Sauvegardes et stockage | Proxmox Backup Server, WAL-G, Garage (S3) |
-| Chiffrement | LUKS2 déverrouillé par TPM 2.0 (Clevis), Tang pour le hors-site |
-| IA d'exploitation | colibrì (modèles « mélange d'experts » en local) |
+| Web | Traefik, Caddy avec Coraza et OWASP CRS |
+| Accès et identité | Teleport (édition Community, tbot), Authentik (OpenID, passkeys), Vaultwarden |
+| Infra as code | OpenTofu, Ansible, étiquettes git signées, SOPS et age |
+| Chaîne d'approvisionnement | Gitea, BuildKit sans root, ko, Syft, Grype, gitleaks, Opengrep, OSV-Scanner, cosign, zot, Renovate |
+| Conteneurs hors cluster | Podman sans root (Quadlet) |
+| Observabilité | Prometheus, Alertmanager, Grafana, Wazuh, ntfy |
+| IA d'exploitation | llama.cpp, modèle local sur GPU grand public |
 
 ## Légende des schémas
 
@@ -84,7 +82,7 @@ Le petit matériel ne gagne pas en puissance brute. Il gagne par la conception :
 flowchart LR
     I(("Internet"))
     F{{"Pare-feu, routeur, VPN"}}
-    H[["Hyperviseur ou stockage"]]
+    H[["Hyperviseur, nœud ou stockage"]]
     V["Machine virtuelle, conteneur ou service"]
     P(["Personne"])
     I --- F --- H --- V --- P
@@ -98,10 +96,11 @@ flowchart LR
 
 - **Diagnostiquer avant de corriger** : la cause est prouvée (trace système, journal, comparaison d'empreintes) avant
   tout correctif.
-- **Tester pour de vrai** : redémarrage à froid, panne simulée, restauration de sauvegarde, coupure d'une machine.
-  Plusieurs bugs n'étaient visibles qu'ainsi.
-- **Toute modification risquée a un retour arrière automatique** (réseau, pare-feu, mises à jour) et une sauvegarde de
-  l'état précédent.
-- **Une brique n'entre que si elle est déclarée, surveillée et sauvegardée.** Moins de briques, c'est moins de mises à
-  jour, d'alertes et de pannes à connaître.
-- **Tout est documenté au fil de l'eau**, décisions et pièges compris.
+- **Tester pour de vrai** : coupure de courant franche pendant des écritures, restauration complète, panne simulée.
+  Plusieurs pièges n'étaient visibles qu'ainsi.
+- **Évaluer avant de construire** : chaque plan est jugé sous trois angles (sécurité offensive, exploitation au
+  quotidien, justesse technique) sur une grille de notation commune. Un défaut trouvé sur le papier coûte une heure ; en
+  production, des jours.
+- **Une brique n'entre que si elle est déclarée, surveillée, sauvegardée et comptée** dans un budget d'entretien
+  mesuré chaque mois.
+- **Tout est documenté au fil de l'eau**, décisions et pièges compris, avec une fiche pour chaque panne.

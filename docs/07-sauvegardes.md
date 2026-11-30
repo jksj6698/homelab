@@ -2,109 +2,97 @@
 
 [← Sommaire](../README.md)
 
-**Règle 3-2-1 : trois copies, deux supports, une hors site.** Et chaque sauvegarde est prouvée par une restauration
-automatique chaque semaine : une sauvegarde ne compte qu'une fois sa restauration réussie.
+**Règle 3-2-1 : trois copies, deux supports, une hors site.** Et une sauvegarde ne compte qu'une fois sa
+restauration réussie.
 
 ```mermaid
 flowchart LR
     subgraph HOME["Maison"]
-        H1[["Hyperviseur façade"]]
-        H2[["Hyperviseurs du cœur"]]
-        H3[["Hyperviseur plateforme"]]
-        DB["Bases de données"]
-        S3["Stockage objet"]
+        H[["Hyperviseurs"]]
+        ETCD["Instantané etcd<br/>du cluster"]
+        EXP["Exports à part<br/>pare-feu, forge, Teleport,<br/>mots de passe, base du portail"]
         PBS[["Coffre<br/>serveur de sauvegarde"]]
-        BANC["Banc de restauration"]
+        BANC["Banc de restauration<br/>zone sans route"]
     end
     subgraph SITE2["Second site"]
         PBS2[["Coffre hors site"]]
     end
-    USB[["Disque hors ligne<br/>chiffré, débranché"]]
+    USB[["Disque hors ligne<br/>débranché"]]
+    V2["VPS 2"]
 
-    H1 == "écrit, sans pouvoir effacer" ==> PBS
-    H2 == "écrit, sans pouvoir effacer" ==> PBS
-    H3 == "écrit, sans pouvoir effacer" ==> PBS
-    DB == "journal de transactions<br/>chiffré avant l'envoi" ==> S3
+    H == "écrit, sans pouvoir effacer" ==> PBS
+    PBS == "tire, chiffré" ==> ETCD
+    PBS == "tire, chiffré" ==> EXP
     PBS2 == "tire par WireGuard" ==> PBS
     PBS -. "copie mensuelle" .-> USB
-    BANC -- "restaure, teste, détruit<br/>chaque semaine" --> PBS
+    EXP -. "configuration du pare-feu" .-> V2
+    BANC -- "restaure, teste, détruit" --> PBS
 ```
 
 ## Le coffre
 
-Une machine dédiée, qui ne fait tourner qu'un **Proxmox Backup Server**.
+Une machine dédiée, qui ne fait tourner qu'un **Proxmox Backup Server**, au niveau 0.
 
-- **Un espace, un jeton et une clé par hôte.** Chaque hyperviseur sauvegarde dans son propre espace du coffre, avec un
-  jeton qui peut **créer des sauvegardes, mais ni les élaguer, ni les supprimer, ni lire celles des autres étages**. Un
-  hôte compromis ne peut pas effacer son passé. En cluster, ces clés auraient été partagées par tous les nœuds.
-- **Chiffrement côté client**, une clé par hôte, gardée dans le coffre à secrets et sur papier hors ligne.
-- **Vérification et ménage** faits par le serveur de sauvegarde lui-même.
-- **Ne sauvegarder que l'irremplaçable** : runners, aperçus et images du registre se reconstruisent depuis git et la
-  CI ; ils n'entrent pas au coffre, qui ne sature donc pas.
+- **Chaque nuit**, avec une rétention en jours, en semaines et en mois, et une vérification chaque semaine.
+- **Un espace, un jeton et une clé par hôte.** Chaque hôte écrit dans son propre espace, avec un jeton qui peut
+  **créer des sauvegardes, mais ni les élaguer, ni les supprimer**. Un hôte compromis ne peut pas effacer son passé.
+- **Chiffrement côté client**, une clé par hôte.
 
-## Les bases à la minute près
+## Ce qui est sauvé à part
 
-Une copie nocturne de VM ne suffit pas pour une base qui change souvent. PostgreSQL envoie **son journal de
-transactions en continu** (WAL-G) vers le stockage objet, **chiffré avant l'envoi** : un stockage compromis ne lit
-rien. On revient à la minute choisie, pas seulement à la nuit d'avant.
+Certaines choses ne sont pas des VM ordinaires. Elles sont exportées **chiffrées à la source**, puis **tirées par le
+coffre**, qui va les chercher avec une clé limitée à une seule commande :
+
+| Quoi | Pourquoi à part |
+|---|---|
+| Configuration du pare-feu | le niveau 0 doit pouvoir se remonter seul ; copiée aussi sur le second VPS et sur une clé USB |
+| Instantané etcd du cluster | le cluster est sans état : tout le reste se reconstruit depuis git |
+| Export de la forge | dépôts, comptes et configuration, relus après chaque export |
+| État de Teleport | rejoindre la porte d'administration sans la reconstruire |
+| Coffre de mots de passe | export chiffré chaque semaine |
+| Base du portail | export logique chaque nuit, hors de la VM |
+
+Les configurations des nœuds du cluster vivent dans git, chiffrées : **un nœud se réinstalle en une vingtaine de
+minutes** depuis un support de rechange.
 
 ## Le hors-site, tiré
 
-Une machine sur un second site, derrière son propre petit pare-feu, fait tourner un serveur de sauvegarde qui **tire**
-les copies du coffre par un tunnel WireGuard.
+Une machine sur un second site fait tourner un serveur de sauvegarde qui **tire** les copies du coffre par un tunnel
+WireGuard, avec une rétention d'un an.
 
-- **La maison ne peut pas effacer la copie hors site** : c'est le second site qui vient chercher.
-- **Aucun port ouvert** sur le second site : le tunnel part de chez lui. Côté maison, ce pair n'atteint que le coffre,
-  en lecture, et le serveur de déverrouillage, rien d'autre.
-- **Son disque se déverrouille par le réseau** (Clevis et Tang) : il ne s'ouvre que s'il joint la maison. Un disque volé
-  seul reste illisible ; une machine volée entière ne contient que des sauvegardes chiffrées dont la clé n'est pas
-  là-bas, et son pair WireGuard est révoqué.
+- **La maison ne peut pas effacer la copie hors site** : c'est le second site qui vient chercher, sans jamais propager
+  une suppression, et en n'acceptant que des copies chiffrées et vérifiées.
+- **Aucun accès d'administration entrant** sur le second site ; son état est remonté au second VPS.
 - **Première synchronisation à la maison**, avant le transport.
 
 ## La copie hors ligne
 
-Chaque mois, une copie complète sur un disque USB chiffré, vérifiée, puis **le disque est débranché aussitôt** et rangé
-ailleurs. Deux disques en rotation, pour qu'il y en ait toujours un hors de portée. C'est la seule copie qu'un
-rançongiciel ne peut pas atteindre, même s'il prenait les deux serveurs de sauvegarde.
+Chaque mois, une copie sur un disque USB branché comme support amovible du serveur de sauvegarde, vérifiée, puis
+**débranchée aussitôt** et rangée ailleurs. C'est la seule copie qu'un rançongiciel ne peut pas atteindre, même s'il
+prenait les deux serveurs de sauvegarde.
 
-## Les clés qui tournent en rond
+## Les clés
 
-Les clés des sauvegardes vivent dans le coffre à secrets, lui-même sauvegardé chiffré. Si le cœur est perdu, **la copie
-papier des clés** (sauvegardes, déverrouillage du coffre à secrets, phrases de chiffrement des disques) est la seule
-sortie : une sauvegarde impossible à déchiffrer ne vaut rien.
-
-**Test annuel** : restaurer tout le cœur sans le coffre à secrets, avec le papier seulement.
+**Une sauvegarde impossible à déchiffrer ne vaut rien.** Les clés de chiffrement des sauvegardes sont gardées en deux
+endroits physiques, jamais avec la copie hors site. Un kit de secours scellé (fiches, copie du dépôt) est vérifié
+chaque mois.
 
 ## Restaurer, pour de vrai
 
-```mermaid
-sequenceDiagram
-    participant C as Minuteur
-    participant B as Banc de restauration
-    participant P as Coffre
-    participant S as Coffre à secrets
-    C->>B: lance l'exercice hebdomadaire
-    B->>S: jeton en lecture et clés de déchiffrement, en mémoire seulement
-    B->>P: restaure une VM tirée au sort
-    B->>B: démarre la VM, teste le service
-    alt le service répond
-        B->>B: note la réussite dans le tableau des preuves
-    else échec
-        B->>C: alerte
-    end
-    B->>B: détruit la VM d'exercice
-```
-
-- **Le banc vit avec les joyaux**, sur une machine du cœur, puisqu'il lit toutes les sauvegardes. Il reçoit un jeton en
-  lecture seule et les clés depuis le coffre à secrets à son réveil, jamais écrits sur disque.
-- **Si le cœur a besoin de la machine pendant un exercice**, la VM d'exercice s'arrête d'abord.
+- **Chaque mois, le banc restaure automatiquement** des VM non critiques sur la machine élastique, dans une zone sans
+  route, les démarre, teste le service, puis les détruit.
+- **Chaque trimestre, une relève** : un étage entier (portail, cœur, exploitation ou accès, à tour de rôle) est relevé
+  sur la machine élastique.
+- **Chaque année, une reprise complète** depuis la seule copie hors site.
+- **La restauration d'etcd est prouvée** : cluster effacé, puis remonté depuis l'instantané, avec ses objets témoins
+  identiques.
 
 ## Ce qu'on peut perdre
 
 | Étage | Perte maximale | Retour en service |
 |---|---|---|
-| Façade | aucune, tout est dans git | sites statiques : quelques minutes ; le reste : moins de 30 min |
-| Cœur, bases | environ une minute | quelques minutes, par la machine jumelle |
-| Cœur, coffre à secrets | un quart d'heure | quelques minutes, plus le déverrouillage |
-| Plateforme | une journée | moins de 4 h |
+| Cluster des sites | aucune, tout est dans git et le registre | un nœud : une vingtaine de minutes ; les sites ne s'arrêtent pas |
+| Portail | une nuit | une à deux heures, par relève |
+| Cœur | une nuit | une à deux heures, par relève |
+| Exploitation | une nuit | quelques heures, par relève ; les sites ne sont pas touchés |
 | Coffre | rien à perdre ailleurs | depuis la copie hors site |

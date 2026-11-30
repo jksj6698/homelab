@@ -2,120 +2,92 @@
 
 [← Sommaire](../README.md)
 
-Cinq couches, toutes centralisées sur la plateforme, et une règle : **une alerte = une action à faire**, avec son
-runbook en lien. Une alerte qui ne demande rien est supprimée.
+Une règle : **une alerte = une action à faire**, avec sa fiche. Une alerte qui ne demande rien est supprimée. Et les
+alertes **sortent de la maison** : si la maison tombe, quelqu'un le sait quand même.
 
 | Couche | Outils | Ce qu'elle voit |
 |---|---|---|
-| Métriques | VictoriaMetrics, vmalert, Alertmanager | santé des machines et des conteneurs, hyperviseurs, sondes externes, consommation électrique, mises à jour, dérive |
-| Journaux | Loki, Grafana Alloy | journaux de toutes les machines et de tous les conteneurs |
-| SIEM | Wazuh | intégrité des fichiers, vulnérabilités du système, règles d'attaque, corrélation |
-| Réseau | Suricata, CrowdSec | attaques sur le fil, bannissements partagés |
-| Applications | WAF, journaux des sites | ce qui se passe dans les micro-VM, que l'hôte ne voit pas |
+| Métriques | Prometheus, Alertmanager, Grafana | santé des machines, du cluster, de Flux, des sauvegardes, des certificats |
+| SIEM | Wazuh | intégrité des fichiers, vulnérabilités, règles d'attaque, corrélation, événements de Teleport |
+| Cluster | Falco, audit de l'API Kubernetes, refus de Cilium | exécutions suspectes, lecture de secrets, changements de droits, sorties refusées |
+| Réseau | Suricata, CrowdSec | attaques sur le fil, bannissements |
+| Externe | sondes du second VPS | ce que voit un visiteur, et le silence de la maison |
 
 ```mermaid
 flowchart LR
-    subgraph M["Sur les machines"]
+    subgraph M["Machines et cluster"]
         NE["exporters"]
-        AL["Alloy"]
-        AW["agent Wazuh"]
-        AC["agent CrowdSec"]
+        AW["agents Wazuh"]
+        FA["Falco, audit Kubernetes"]
     end
-    subgraph PLAT["Plateforme"]
-        VM["VictoriaMetrics<br/>vmalert"]
-        LK["Loki"]
+    subgraph OPS["Exploitation"]
+        PR["Prometheus"]
         WZ["Wazuh"]
+        COL["Collecteur<br/>journaux du cluster"]
         AM["Alertmanager"]
-        GF["Grafana"]
+        ACT["Actions sûres"]
     end
-    FW{{"Pare-feu central<br/>API CrowdSec, Suricata"}}
-    IA["IA d'exploitation"]
-    YOU(["Administrateur<br/>mail et ntfy"])
-
-    VM -- "relève" --> NE
-    AL --> LK
-    AW --> WZ
-    AC -- "signalements" --> FW
-    VM --> AM
-    WZ --> AM
-    AM == "critiques, en direct" ==> YOU
-    AM -- "le reste" --> IA -- "digest" --> YOU
-    GF -- "requêtes" --> VM
-    GF -- "requêtes" --> LK
-```
-
-## Les métriques
-
-- **VictoriaMetrics**, compatible Prometheus et bien plus sobre en mémoire. Les cibles sont rangées dans le dépôt
-  infra, une par machine.
-- **Exporters sur toutes les machines**, hyperviseurs et pare-feu compris, plus l'état des hyperviseurs, des mises à
-  jour, des tunnels Teleport et des agents de sécurité.
-- **Les watts mesurés** : des prises pilotables en local, sans cloud, remontent la consommation de chaque machine.
-
-## Les journaux
-
-Alloy collecte les journaux de toutes les machines et de tous les conteneurs vers Loki, consultables dans Grafana à
-côté des métriques. Les journaux d'audit de Teleport et les refus du pare-feu y arrivent aussi.
-
-## Wazuh
-
-- **Intégrité des fichiers sensibles en temps réel** : le contenu des fichiers n'est pas recopié dans les alertes,
-  puisque certains contiennent des clés.
-- **Détection des vulnérabilités** : les paquets de chaque machine sont comparés aux bases de CVE.
-- **Corrélation** : règles d'attaque, refus inattendus du pare-feu, fichiers-pièges lus.
-- **Un composant qui voit tout, donc bridé** : commandes à distance coupées sur les agents, réponse active désactivée
-  hors façade.
-
-## Alertes
-
-- **Chaque règle porte un lien vers son runbook**, dans le dépôt infra.
-- **Les alertes critiques partent en direct** vers l'administrateur (mail et ntfy auto-hébergé) **et** vers l'IA
-  d'exploitation. L'IA ne retarde jamais une critique, et ne peut pas la faire taire.
-- **Les autres passent par l'IA**, qui les regroupe et les résume en digest (voir
-  [IA d'exploitation](12-ia-exploitation.md)).
-- **Des réparations choisies d'avance** : une alerte précise déclenche une réparation écrite à l'avance, sans risque,
-  limitée en nombre et journalisée. Un service planté est relancé trois fois au plus, puis on alerte ; une sauvegarde
-  ratée est retentée une fois ; un disque trop rempli voit ses caches et ses vieilles images nettoyés.
-
-| Famille | Exemples |
-|---|---|
-| Disponibilité | site injoignable de l'extérieur, machine injoignable, signal de vie manquant |
-| Accès | machine plus joignable par Teleport, redémarrage qui la rendrait injoignable |
-| Intrusion | fichier-piège lu, flux refusé inattendu, volume sortant anormal |
-| Chaîne d'approvisionnement | image sans signature valide, vulnérabilité critique dans une image en service |
-| Mises à jour | correctifs en attente trop longtemps, retour arrière, porte de santé rouge |
-| Dérive | écart entre le réel et le déclaré |
-| Sauvegardes | sauvegarde ou exercice de restauration en échec |
-
-## Les tableaux de bord
-
-Grafana porte les **tableaux d'objectifs** : disponibilité et latence des sites, taux d'erreur, état des anneaux,
-dérive, watts, et une ligne par promesse du [tableau des preuves](13-resilience.md#les-preuves).
-
-## La supervision externe
-
-Toute la supervision vit à la maison : si la maison perd le courant ou internet, plus rien n'alerte. Une sonde tourne
-donc **ailleurs**, sur le second VPS, chez l'autre hébergeur, avec un seul outil et **aucun accès entrant** vers l'infra.
-
-```mermaid
-flowchart LR
-    subgraph EXT["Second VPS"]
-        PROBE["Sonde externe"]
+    subgraph V2["VPS 2"]
+        NT["ntfy"]
+        PROBE["Sondes externes,<br/>signal de vie"]
     end
-    SITES(["Sites et entrée<br/>vus d'internet"])
-    AM["Alertmanager<br/>à la maison"]
-    BAK["Dernière sauvegarde<br/>réussie"]
     YOU(["Administrateur"])
-    SITE2["Second site"]
+    IA["IA d'exploitation<br/>copie, sens unique"]
 
-    PROBE -- "HTTPS" --> SITES
-    AM -. "signal de vie<br/>chaque minute" .-> PROBE
-    BAK -. "signal de vie" .-> PROBE
-    PROBE == "si un signal s'arrête,<br/>par un canal hors maison" ==> YOU
-    SITE2 -- "surveille" --> PROBE
+    PR -- "relève" --> NE
+    AW --> WZ
+    FA --> COL --> WZ
+    PR --> AM
+    WZ --> AM
+    AM == "urgent, de jour" ==> NT ==> YOU
+    AM -- "alertes choisies" --> ACT
+    AM -. "copie" .-> IA
+    PROBE == "si la maison se tait" ==> NT
 ```
 
-- **Elle teste les sites et l'entrée depuis internet**, et mesure la disponibilité réellement observée.
-- **Elle attend deux signaux de vie** : celui d'Alertmanager, et celui de la dernière sauvegarde réussie. Si l'un
-  s'arrête, c'est elle qui prévient, par un canal qui ne passe pas par la maison.
-- **Le second site surveille la sonde** à son tour.
+## Trois niveaux d'alerte
+
+| Niveau | Quand | Exemples |
+|---|---|---|
+| Urgent, avec sonnerie | tout de suite, jour et nuit | site coupé, signal de vie perdu, jeton piège utilisé, Falco critique, signature refusée, écart de version |
+| De jour | dans la journée | sauvegarde ratée, disque qui se remplit, certificat proche de l'échéance, nœud perdu |
+| Rapport du matin | lu au calme | tout le reste |
+
+- **Chaque alerte renvoie à sa fiche** : symptôme, cause, correction, et qui a le droit d'agir.
+- **Des événements de test sonnent régulièrement**, pour prouver que la chaîne d'alerte marche de bout en bout.
+- **Les métriques trop bavardes sont coupées** à la source, et le SIEM a son plafond de mémoire avec une alerte avant.
+
+## Les actions sûres
+
+Quelques réparations, écrites à l'avance, sont lancées par une alerte précise :
+
+1. redémarrer un service en échec ;
+2. relancer le tirage signé sur un hôte en dérive ;
+3. relancer une sauvegarde ratée ;
+4. vider les journaux tournés d'un disque plein ;
+5. redémarrer un déploiement en échec dans le cluster ;
+6. suspendre Flux pour un site dont le déploiement échoue ;
+7. geler les déploiements si une vérification échoue ;
+8. relancer la synchronisation de la copie statique.
+
+Garde-fous : chaque action est écrite, réversible et essayée régulièrement ; un plafond par heure, trois essais puis
+une alerte ; **jamais sur le niveau 0**, jamais d'effacement ni de bascule de base ; jamais déclenchée par l'IA ; une
+identité machine courte, et une trace de chaque action dans le SIEM.
+
+## Le niveau 0 sous surveillance
+
+Les événements de Teleport (session de niveau 0, nouvel utilisateur, rôle, jeton, appareil de double authentification)
+et la comparaison nocturne de la configuration du pare-feu, du coffre et de Teleport sonnent sur le téléphone. Les
+postes d'administration et de signature ont eux aussi leur agent Wazuh.
+
+## La surveillance externe
+
+Toute la supervision interne vit à la maison : si la maison perd le courant ou internet, plus rien n'alerte de
+l'intérieur. Le **second VPS**, chez un autre hébergeur, surveille donc de l'extérieur, sans aucun accès entrant vers
+la maison :
+
+- **un signal de vie** de l'exploitation, qui sonne au bout de quelques minutes de silence ;
+- **des sondes HTTP** sur les sites, comme un visiteur ;
+- **l'empreinte des pages et des certificats**, pour voir une défiguration ou un certificat changé ;
+- **les journaux de transparence des certificats**, pour voir un certificat émis ailleurs ;
+- **la fraîcheur des versions** : chaque hôte et le cluster doivent appliquer la dernière étiquette signée.
