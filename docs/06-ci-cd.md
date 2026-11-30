@@ -1,149 +1,115 @@
-# CI/CD
+# Chaîne de changement
 
 [← Sommaire](../README.md)
 
-**Une image n'arrive en production que si elle a été construite par la CI, scannée, signée, puis vérifiée au moment du
-déploiement.** Une image signée à la main ou venue d'ailleurs est refusée.
-
-Les sites sont construits par **Gitea Actions**. Un seul workflow, défini au niveau de l'organisation, s'applique à tous
-ses dépôts, actuels et futurs : aucun projet n'a de fichier de pipeline à maintenir.
+**Rien n'arrive en production sans être passé par une relecture complète, une clé matérielle, une construction
+fermée et deux signatures.** Chaque maillon vérifie le précédent, et aucun n'a les droits partout.
 
 ## La chaîne
 
 ```mermaid
 flowchart LR
-    C["Commit signé"]
-    subgraph RUN["Runner éphémère · pool élastique"]
-        direction TB
-        CHK["Contrôles<br/>secrets, code, dépendances"]
-        BLD["Construction<br/>BuildKit sans root"]
-        SCAN["Scan de l'image<br/>et SBOM"]
-        SIGN["Signature<br/>clé gardée par le coffre à secrets"]
-        CHK --> BLD --> SCAN --> SIGN
-    end
-    REG["Registre<br/>image, signature, SBOM"]
-    DAST["Scan dynamique<br/>de l'aperçu"]
-    DEP{"Signature<br/>et architecture<br/>valides ?"}
-    OK["Déployée"]
-    KO["Refus et alerte,<br/>rien ne change"]
+    W["1. Écrire<br/>forge de dev, aperçus"]
+    S["2. Relire et signer<br/>poste de signature,<br/>clé matérielle"]
+    P["3. Dépôt de production<br/>refuse ce qui n'est<br/>pas signé"]
+    B["4. Construire<br/>usine, sans réseau,<br/>sans clé"]
+    B2["5. Seconde construction<br/>même condensat ?"]
+    A["6. Autoriser<br/>runner de confiance"]
+    AP["7. Appliquer<br/>VM et cluster tirent<br/>leur état"]
+    AD["8. Admettre<br/>deux signatures"]
 
-    C ==> CHK
-    SIGN ==> REG
-    REG --> DAST
-    REG ==> DEP
-    DEP -- "oui" --> OK
-    DEP -- "non" --> KO
+    W ==> S ==> P ==> B ==> A ==> AP ==> AD
+    B --> B2 --> A
 ```
+
+### 1. Écrire
+
+Le code s'écrit sur le poste de développement et part vers une **forge de développement** (Gitea), dans la zone non
+fiable. Chaque poussée construit un **aperçu** par un runner sans root, avec une analyse dynamique (OWASP ZAP). La forge
+de développement ne signe jamais rien pour la production.
+
+### 2. Relire et signer
+
+Sur le **poste de signature**, l'administrateur récupère les changements et relit **le diff complet depuis la
+dernière version signée**, jamais un résumé.
+
+- **Les chemins sensibles attendent un jour** : configuration des outils, dépendances, scripts de construction, listes
+  blanches, clés.
+- **Un filtre signale les caractères invisibles ou bidirectionnels** et un résumé déterministe accompagne le diff.
+- **La signature se fait par clé matérielle FIDO2**, touche physique exigée, sur le commit et sur une étiquette de
+  version au numéro toujours croissant, avec une date d'expiration.
+
+### 3. Le dépôt de production
+
+Un dépôt git nu, dans le cœur, joint en SSH. Il n'accepte que la clé du poste de signature, et **un crochet refuse
+les suppressions, les retours arrière et les objets non signés**. Il pousse ensuite vers le miroir du registre, que les
+machines lisent.
+
+### 4. Construire
+
+L'**usine** part de l'étiquette vérifiée, jamais d'un workflow de forge. La recette est figée dans l'usine et le
+conteneur de construction n'a aucune clé.
 
 | Étape | Outils | Ce qui fait échouer |
 |---|---|---|
-| Forge | Gitea | un commit non signé sur une branche protégée |
-| Contrôles | gitleaks, semgrep, gosec, govulncheck | un secret, ou un résultat critique |
-| Construction | BuildKit sans root | une erreur de build |
-| Scan et SBOM | Trivy (vulnérabilités, infra as code, liste des composants en CycloneDX) | une vulnérabilité critique |
-| Signature | cosign, clé dans le moteur Transit d'OpenBao | — |
-| Registre | zot, scan des CVE intégré | — |
-| Déploiement | cosign verify, contrôle de l'architecture | une signature absente ou invalide, une mauvaise architecture |
-| Aperçu | OWASP ZAP | un résultat bloquant avant la promotion en production |
+| Secrets | gitleaks (aussi avant chaque commit) | un secret |
+| Code | Opengrep, gosec, staticcheck, règles de sécurité ESLint | un résultat critique |
+| Dépendances | govulncheck, OSV-Scanner (base hors ligne) | une vulnérabilité connue |
+| Configuration | kubeconform, tests Kyverno, tflint, ansible-lint | une configuration invalide |
+| Construction | ko pour le Go ; BuildKit sans root pour les sites, image finale `FROM scratch` sur base durcie | une erreur, ou un accès réseau |
+| Preuves | SBOM (Syft) et provenance de construction, attestés | — |
+| Analyse de l'image | Grype | une vulnérabilité bloquante |
+| Signature « construite » | cosign, hors du conteneur | — |
 
-## Les runners
+- **Construction sans réseau** : les dépendances sont tirées avant, par le proxy de sortie.
+- **Deux architectures** (arm64 et amd64), dans des index multi-architecture signés.
+- **Reconstruction régulière de tout** par un commit de mise à jour signé (Renovate), pour suivre les correctifs.
+- **Les sites ne contiennent aucun script hors liste** : une image qui en contient est refusée.
 
-- **Un runner neuf par job, détruit après**, sur le pool élastique qui se réveille quand la file de jobs s'allonge (voir
-  [résilience](13-resilience.md#le-pool-élastique)). Les builds ne saturent plus le disque d'une machine permanente.
-- **BuildKit sans root**, avec sa propre politique de ménage du cache, plafonnée.
-- **Conteneurs de job bridés** : pas de mode privilégié, aucun dossier de l'hôte monté, mémoire, processeurs et nombre
-  de processus limités, durée maximale.
-- **Deux architectures** : amd64 pour la façade, arm64 pour ce qui tourne sur les Raspberry Pi. Le déploiement vérifie
-  l'architecture de l'image avant de la lancer.
-- **Jamais à côté des joyaux** : le pool élastique exécute du code non fiable, il est de confiance basse et revient à un
-  instantané propre à chaque démarrage.
+### 5. Seconde construction
 
-## Trois branches, trois destinations
+Une VM jetable, sans secret, reconstruit les binaires Go de son côté. **Les condensats doivent être identiques** :
+une usine compromise ne peut pas glisser seule un binaire différent.
 
-```mermaid
-flowchart TB
-    AUT(["Développeurs"])
-    subgraph G["Forge Git"]
-        D["branche dev"]
-        P["branche preview"]
-        M["branche main"]
-    end
-    PE["Aperçu interne"]
-    PK["Aperçu client<br/>adresse aléatoire et mot de passe"]
-    W["Production"]
+### 6. Autoriser
 
-    AUT -- "push" --> D
-    D -- "demande d'ajout,<br/>fusionnée par le propriétaire" --> P
-    P -- "demande d'ajout,<br/>fusionnée par le propriétaire" --> M
-    D == "construit et déployé" ==> PE
-    P == "construit, scanné, déployé" ==> PK
-    M -. "automatique pour<br/>les projets autorisés" .-> W
-```
+Le **runner de confiance** vérifie l'étiquette, la filiation des commits, l'égalité des condensats, le SBOM, la
+provenance et les analyses, puis signe « autorisée ». Les images tierces ont un condensat fixé par un commit signé et
+leur signature d'origine est vérifiée avant les deux signatures maison.
 
-- **`dev`** : chaque push part en aperçu interne.
-- **`preview`** : aperçu pour le client, à une adresse aléatoire protégée par mot de passe, et scan dynamique avant toute
-  promotion. Il expire après quelques jours sans nouveau déploiement.
-- **`main`** : production. Le déploiement automatique est réservé aux projets explicitement autorisés.
+### 7. Appliquer
 
-## La mise en production
+Personne ne pousse sur les machines : **chacune tire son état et le vérifie** (voir [mises à jour](09-mises-a-jour.md)).
 
-```mermaid
-flowchart TB
-    F(["Fusion sur main"])
-    L{"Projet autorisé ?"}
-    X["Rien ne se passe"]
-    B["Construction, scans,<br/>signature"]
-    I["Image publiée sous<br/>l'identifiant du commit"]
-    S{"Signature valide<br/>et site déclaré ?"}
-    R["Refus, rien n'est touché"]
-    D["La façade tire cette<br/>version exacte"]
-    H{"Stable, puis<br/>réponse HTTP ?"}
-    OK["En ligne"]
-    KO["Version précédente remise,<br/>alerte"]
+- **VM** : un petit outil maison tire l'étiquette du miroir, vérifie sa signature, son numéro et la filiation, puis
+  applique Ansible en local et envoie un rapport signé.
+- **Cluster** : Flux suit les étiquettes signées par les seules clés de l'administrateur.
+- **Création des VM** : OpenTofu, dans le runner de confiance, avec un jeton limité à un pool de VM.
 
-    F --> L
-    L -- "non" --> X
-    L -- "oui" --> B --> I --> S
-    S -- "non" --> R
-    S -- "oui" --> D --> H
-    H -- "oui" --> OK
-    H -- "non" --> KO
-```
+### 8. Admettre
 
-- **Version exacte** : la production tire l'image du commit fusionné, jamais une étiquette « dernière version » qui
-  aurait pu changer entre-temps.
-- **Tirée, pas poussée** : la façade va chercher l'image au registre et vérifie elle-même la signature. Personne ne
-  détient d'accès en écriture sur elle.
-- **Périmètre fermé** : un site qui n'est pas déclaré dans le dépôt infra ne peut pas être touché par la CI.
-- **Contrôles avant et après** : le nouveau site doit rester stable puis répondre en HTTP ; sinon, la version
-  précédente revient seule.
-- **Exposition** : chaque site reçoit ses propres réglages au reverse proxy, dont HSTS et une limite de débit par
-  adresse, et passe par le pare-feu applicatif.
+- **Dans le cluster**, Kyverno exige les deux signatures, d'une clé chacune, et refuse tout le reste.
+- **Sur les VM**, Podman n'accepte que les images qui portent les mêmes deux signatures.
 
-## Garde-fous
+Des tests négatifs vérifient régulièrement qu'une image signée une seule fois, ou pas du tout, est bien refusée.
 
-- **Commits signés obligatoires** sur `main` et sur les branches d'anneau, fusion par revue.
-- **Le code du dépôt n'est jamais exécuté dans le conteneur du job** : il est seulement construit par BuildKit, ou
-  envoyé tel quel. Aucune donnée du commit n'est insérée dans un script.
-- **Un secret par étape**, et aucun n'apparaît dans les journaux.
-- **La clé de signature ne sort jamais du coffre à secrets** : le runner demande une signature, il ne voit jamais la
-  clé.
-- **Branches protégées** : poussée et fusion vers `preview` et `main` réservées au propriétaire, poussée forcée
-  interdite. Les règles sont posées automatiquement sur chaque nouveau dépôt.
-- **Second verrou dans le workflow** : un déploiement de `preview` ou `main` est refusé si celui qui l'a déclenché n'est
-  pas le propriétaire, même si une protection manquait.
-- **Un seul conteneur par projet** : aucun fichier compose venu du dépôt n'est appliqué, puisqu'il pourrait demander le
-  mode privilégié ou monter le disque de l'hôte.
+### Contrôler
 
-## Deux modes de construction
+Le second VPS compare la version appliquée par chaque hôte et par le cluster à la dernière étiquette signée. **Un
+écart qui dure sonne** : un gel oublié, un rejeu ou un retour en arrière.
 
-| Mode | Détecté quand | Résultat |
+## Les aperçus
+
+| Aperçu | Pour qui | Accès |
 |---|---|---|
-| `dockerfile` | le dépôt contient un Dockerfile | image construite à partir de ce Dockerfile |
-| `static` | pas de Dockerfile, mais un `index.html` ou plusieurs maquettes | image nginx durcie générée par le workflow, avec une page de choix quand il y a plusieurs maquettes |
+| Interne | l'équipe | réseau de la maison et VPN |
+| Client | le client | adresse aléatoire et mot de passe, expire sans nouveau déploiement |
 
-## Arrêter un aperçu
+Les aperçus vivent dans la zone non fiable, dans une VM Talos à part, chaque pod dans un bac à sable gVisor. Ils ne
+reçoivent aucune signature de production.
 
-- **Bouton dans la forge** (workflow manuel réservé au propriétaire) : aperçu interne, client ou les deux ; arrêt
-  simple ou suppression complète.
-- **Expiration automatique** des aperçus clients restés sans nouveau déploiement.
+## Le contenu des clients
+
+Les clients modifient le contenu de leur site depuis l'espace client, sans jamais toucher au code : textes en Markdown
+et images seulement, dans le seul dossier de leur site, avec une clé propre à chaque site. L'usine et le runner
+n'acceptent cette clé que pour ce dossier (voir [espace client](11-espace-client.md)).

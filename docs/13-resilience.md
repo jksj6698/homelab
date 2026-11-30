@@ -2,118 +2,80 @@
 
 [← Sommaire](../README.md)
 
-Un nœud par étage ne laisse pas tout debout quand on débranche une machine, et l'architecture ne le prétend pas. Elle
-choisit, panne par panne, ce qui reprend et en combien de temps, puis **le prouve par des exercices réguliers**.
+L'architecture vise un **niveau professionnel sur les applications, pas sur la redondance** : pas de second site
+actif, pas de pare-feu en double actif. Elle choisit, panne par panne, ce qui reprend et en combien de temps, puis
+**le prouve par des exercices réguliers**.
 
 ## Les pannes couvertes
 
 | Panne | Qui reprend | Ce qui marche |
 |---|---|---|
-| Un VPS d'entrée | l'autre VPS, déjà actif | tout, sans rien basculer ; le VPS mort se recrée depuis git |
-| La façade seule | les VPS envoient vers la façade de secours du second site | les sites statiques tout de suite ; tout, une fois la façade réinstallée depuis git, en moins de 30 min |
-| Une machine du cœur | sa jumelle relance les VM répliquées | tout, après quelques minutes ; le coffre à secrets attend son déverrouillage |
-| La plateforme | restauration sur le pool élastique | la supervision revient en moins de 4 h ; les sites ne sont pas touchés |
-| La maison entière (courant, fournisseur, pare-feu) | la façade de secours du second site, via les VPS | les sites statiques ; l'espace client est fermé, page de maintenance |
+| Un nœud du cluster | les deux autres | tout : l'entrée tourne sur chaque nœud, chaque site a deux répliques sur des nœuds distincts ; le nœud se réinstalle depuis git |
+| Un switch | ports préréglés sur l'autre switch | les sites, par la copie statique pendant la bascule |
+| Le relais d'entrée | reconstruit depuis git, ou DNS vers la copie statique | les sites statiques ; les formulaires en file chiffrée |
+| La maison entière (courant, fournisseur d'accès, pare-feu) | la copie statique du second VPS | les sites statiques ; formulaires en file ; l'espace client fermé |
+| Le pare-feu | disque de rechange préinstallé, puis pare-feu de secours à froid | quelques dizaines de minutes ; la copie statique sert pendant ce temps |
+| Le portail, le cœur ou l'exploitation | la machine élastique, en mode relève | une à quelques heures |
 | Le coffre | la copie hors site | rien n'est perdu ailleurs |
 
-## Le cœur et sa jumelle
+## Le cluster des sites
+
+- **Trois nœuds, dont un peut tomber** : etcd garde son quorum, l'entrée tourne sur chaque nœud, les sites ont deux
+  répliques et un budget de perturbation.
+- **Un nœud de rechange est prêt**, avec son support : il se réinstalle depuis git en une vingtaine de minutes.
+- **Si le quorum est perdu**, une fiche décrit la reprise depuis l'instantané etcd, et elle a été jouée pour de vrai.
+
+## Le mode relève
+
+La **machine élastique** porte en temps normal le banc et des charges non critiques. En **mode relève**, elle arrête
+ces VM, branche les zones prévues et relance l'étage tombé depuis les sauvegardes.
+
+- Le portail et le cœur reviennent en une à deux heures, l'exploitation en quelques heures.
+- **Exercice chaque trimestre, à tour de rôle** : portail, cœur, exploitation, accès.
+
+## Pendant que la maison est noire
 
 ```mermaid
 flowchart LR
-    subgraph CL["Cluster du cœur"]
-        B[["Machine du cœur"]]
-        B2[["Machine jumelle"]]
-    end
-    Q["Arbitre de quorum<br/>sur un Raspberry Pi"]
-    B == "réplication ZFS<br/>bases : chaque minute<br/>le reste : régulièrement" ==> B2
-    B --- Q
-    B2 --- Q
+    VIS(["Visiteur"])
+    V1{{"VPS 1 · relais"}}
+    HOME["Maison<br/>injoignable"]
+    COPY["VPS 2 · copie statique<br/>certificats de quelques jours"]
+    Q["File chiffrée<br/>des formulaires"]
+
+    VIS --> V1
+    V1 -. "nœuds en échec" .-x HOME
+    V1 == "bascule automatique" ==> COPY
+    COPY -- "formulaires,<br/>clé publique seulement" --> Q
 ```
 
-- **Jamais deux bases actives à la fois.** Si la machine principale est seulement isolée du réseau, elle perd le quorum
-  et son chien de garde la redémarre avant que la jumelle ne relance quoi que ce soit. C'est tout le rôle de l'arbitre.
-- **Les identifiants dynamiques de base durent plusieurs heures**, bien plus que le temps de retour du cœur : une panne
-  du cœur ne fait pas tomber le reste en cascade.
-- **Le zéro coupure** demanderait de doubler chaque application ; trop lourd à tenir seul, il n'est pas visé.
+- **La copie garde la dernière version saine de chaque site**, et la bascule se fait site par site.
+- **Les formulaires sont chiffrés à l'arrivée** avec une clé publique : le VPS ne peut pas les relire. Ils sont relus
+  au retour de la maison.
+- **Le retour est automatique** après un temps de bonne santé.
 
-## Le second site
+## Les portes de validation
 
-Une machine derrière son propre pare-feu, avec deux VM séparées :
+Avant d'accueillir un client, chaque mécanisme passe une **porte**, avec un seuil chiffré :
 
-- **un serveur de sauvegarde** qui tire les copies du coffre (voir [sauvegardes](07-sauvegardes.md)) ;
-- **une façade de secours** qui ne sert que les sites statiques, tirés du registre.
-
-**Aucune donnée client ne vit hors de la maison** : pendant une bascule, l'espace client est fermé. Limite acceptée :
-la façade exposée du second site partage sa machine avec la copie hors site, chiffrée mais effaçable ; le coffre de la
-maison garde toujours la sienne.
-
-## Le pool élastique
-
-Le pool **dort par défaut** et ne s'allume que quand il sert : la même capacité de pointe que de gros serveurs toujours
-allumés, pour une fraction des watts.
-
-```mermaid
-flowchart LR
-    subgraph WAKE["Ce qui le réveille"]
-        J["File de jobs CI<br/>qui s'allonge"]
-        I["Incident ou rapport<br/>de l'IA d'exploitation"]
-        N["Tâches de nuit<br/>scans complets"]
-        D["Machine d'étage morte<br/>à restaurer"]
-    end
-    C["Contrôleur<br/>ne sait qu'allumer"]
-    P[["Pool élastique<br/>racine remise à zéro<br/>au démarrage"]]
-    OFF["S'éteint seul<br/>après inactivité"]
-
-    J --> C
-    I --> C
-    N --> C
-    D --> C
-    C -- "réveil réseau<br/>ou prise pilotée" --> P --> OFF
-```
-
-- **Le contrôleur ne sait qu'allumer.** Il n'a aucun droit d'extinction : un attaquant qui le prend ne peut pas couper
-  l'infra.
-- **Chaque nœud s'éteint seul**, après un temps d'inactivité décidé localement.
-- **Éphémère** : au démarrage, la racine revient à un instantané propre (retour arrière ZFS). Rien de la veille ne
-  survit : c'est l'immuabilité là où elle ne coûte rien.
-- **De confiance basse** : il exécute du code non fiable (CI), donc jamais à côté des joyaux. Quand il sert à restaurer
-  une machine d'étage morte, il passe dans la zone de l'étage, ne fait rien d'autre, puis est réinstallé avant de
-  reprendre le calcul.
-
-## Les preuves
-
-On ne gagne pas sur le budget, on gagne sur ce qui se mesure. Chaque promesse a une cible, une méthode et une
-fréquence ; les résultats vivent dans un tableau Grafana.
-
-| Preuve | Cible | Comment on mesure | Fréquence |
-|---|---|---|---|
-| Reconstruction depuis git | toute l'infra en moins de 4 h | exercice chronométré sur le pool élastique | trimestrielle |
-| Restauration | 100 % de réussite | le banc restaure, teste, détruit | hebdomadaire |
-| Perte de la façade | sites de retour en moins de 10 min | test de chaos : on coupe la façade | mensuelle |
-| Bascule de site | sites statiques servis depuis le second site en quelques minutes | test de chaos : on coupe la box de la maison | trimestrielle |
-| Bascule du cœur sans double écriture | la machine isolée redémarre seule, la jumelle ne relance qu'après | test de chaos : on débranche le câble | trimestrielle |
-| Bases à la minute | base revenue à une minute choisie | exercice de restauration depuis le journal de transactions | trimestrielle |
-| Reprise sans le coffre à secrets | cœur restauré avec la seule copie papier des clés | exercice sur le banc de restauration | annuelle |
-| Clients cloisonnés | le site A ne joint jamais le site B | test automatique dans la CI | à chaque changement réseau |
-| Évasion contenue | aucun accès au voisin | conteneur piégé dans une micro-VM, tentative de sortie | à chaque version de Kata |
-| Aucune confiance entre hôtes | root sur un hôte ne donne rien sur les autres | depuis la façade : SSH, API Proxmox et sauvegarde vers les autres hôtes, tout refusé | mensuelle |
-| Images signées en production | 100 % | vérification de signature au déploiement | continue |
-| Dérive | aucun écart non expliqué | `tofu plan` et `ansible --check` | quotidienne |
-| Délai de résumé | moins de 2 min | horodatage de l'alerte au digest | continue |
-| Critiques ratées par l'IA | zéro | jeu d'alertes étiquetées | à chaque modèle |
-| Voie de secours d'administration | entrer sans Teleport ni etcd | console locale et clé d'urgence | trimestrielle |
-| Consommation au repos | sous 80 W | prises pilotées et Grafana | continue |
-
-Une note de maturité ne compte que si une preuve datée la justifie.
-
-## Les points de panne uniques, assumés
-
-| Point | Parade |
+| Porte | Ce qui est prouvé |
 |---|---|
-| Le pare-feu central | configuration exportée automatiquement, et un pare-feu de secours montable en une demi-heure sur une autre machine ; pendant ce temps, les sites statiques passent par le second site |
-| Le câble et le switch principal | les sites statiques passent par le second site |
-| Le registre | les déploiements s'arrêtent, ce qui tourne continue |
-| Le stockage objet | le retour à la minute des bases en dépend ; la sauvegarde nocturne reste |
-| Le coffre à secrets | déverrouillage manuel, copie papier des clés |
+| Démarrage des Raspberry Pi | dix coupures de courant franches sous charge, pendant des écritures, sans rien perdre ; une mise à jour A/B réussie |
+| Disque d'etcd | latence d'écriture synchrone sous un seuil fixé, mesurée sous charge, avec une alerte au-delà |
+| Charge de l'entrée | la chaîne complète (relais, tunnel, entrée, WAF, site) tient dix fois le pic observé, sous un seuil de latence et de processeur |
+| Restauration d'etcd | cluster effacé puis remonté depuis l'instantané, objets témoins identiques |
+| Signatures | une image signée une seule fois, ou pas du tout, est refusée |
+| Anti-retour | une version plus ancienne, ou un ancien commit présenté sous un nouveau numéro, est détecté et sonne |
+| Alertes | dix événements de test arrivent jusqu'au téléphone |
+| Relève | un étage relevé sur la machine élastique dans le temps annoncé |
+| Reprise complète | toute l'infra remontée depuis la seule copie hors site |
+| Entretien | le temps passé, mesuré chaque semaine, reste dans le budget |
 
-Chacun a sa parade ou son délai de retour, et la supervision externe les surveille.
+Une porte qui échoue a son **repli écrit d'avance** : changer de support, alléger le WAF, ou passer les nœuds sur des
+machines x86 sans changer le reste.
+
+## Faire évoluer sans tout refaire
+
+Kubernetes et Talos acceptent des nœuds arm64 et x86 dans le même cluster, et toutes les images sont déjà construites
+pour les deux. Passer aux x86 se fera donc **un nœud à la fois** : en joindre un, vider un Raspberry Pi, le retirer,
+recommencer. Les sites restent servis tout du long.

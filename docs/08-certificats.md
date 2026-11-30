@@ -2,71 +2,75 @@
 
 [← Sommaire](../README.md)
 
-Deux familles de certificats, deux mécanismes :
+Tous les certificats publics viennent de Let's Encrypt, par défi DNS. **Une seule machine du cœur détient le jeton de
+l'API DNS** : ni le cluster, ni les VPS, ni les autres machines ne peuvent émettre de certificat.
 
-| Famille | Émetteur | Durée | Où |
-|---|---|---|---|
-| Sites publics et interfaces | Let's Encrypt | quelques semaines, renouvelés bien avant l'échéance | façade, interfaces d'administration |
-| Entre services | PKI interne du coffre à secrets | quelques jours | TLS mutuel entre services internes |
+| Pour | Clé | Comment le certificat arrive |
+|---|---|---|
+| Sites, dans le cluster | propre au cluster, distincte de toute autre | chiffré dans git, appliqué par Flux |
+| Copie statique du second VPS | propre à la copie | certificats de quelques jours seulement |
+| Interfaces internes | propre à chaque machine | relais de signature |
 
-Dans les deux cas, **la clé privée ne quitte jamais sa machine**.
+Dans tous les cas, **la clé d'une machine ne quitte jamais cette machine**, et l'autorité qui détient le jeton DNS ne
+sert que des noms autorisés.
 
-## Sites publics
+## Le domaine verrouillé
 
-Le reverse proxy de la façade obtient et renouvelle lui-même les certificats des sites. Les VPS d'entrée ne voient
-jamais une clé : ils font suivre le trafic chiffré sans le déchiffrer (voir [réseau](02-reseau.md)).
+- **Compte du registrar et du DNS protégés par clé matérielle.**
+- **Enregistrement CAA** : seul le compte ACME de l'infra peut obtenir un certificat, et seulement par défi DNS.
+- **Jeton DNS limité** à la zone des défis ACME : volé, il ne permet pas de détourner le domaine.
+- **Journaux de transparence des certificats surveillés** depuis le second VPS : un certificat émis ailleurs sonne.
+
+## Les sites, sans identifiants dans le cluster
+
+Le cluster n'a ni identifiants DNS ni sortie vers l'API du fournisseur DNS. La machine des certificats obtient le
+certificat, **le chiffre elle-même** pour les clés du cluster et de l'administrateur, et seul le fichier chiffré
+rejoint le dépôt. La clé du certificat ne passe jamais en clair par un poste.
+
+```mermaid
+sequenceDiagram
+    participant C as Machine des certificats
+    participant L as Let's Encrypt
+    participant O as API DNS
+    participant A as Poste de signature
+    participant G as Dépôt de production
+    participant F as Flux, dans le cluster
+    C->>L: commande ACME
+    L-->>C: défi DNS-01
+    C->>O: publie l'enregistrement TXT
+    L-->>C: certificat signé
+    C->>C: chiffre certificat et clé (SOPS)
+    C-->>A: fichier chiffré seulement
+    A->>G: commit et étiquette signés
+    F->>G: tire l'étiquette, vérifie, déchiffre, applique
+```
+
+Une alerte prévient bien avant l'échéance, puis une seconde, plus urgente, à quelques jours. Les durées de vie des
+certificats publics raccourcissent : le renouvellement est donc un geste court et répété, pas un événement.
 
 ## Interfaces internes : le relais de signature
 
-Les interfaces internes utilisent de vrais certificats Let's Encrypt, obtenus par défi DNS : aucune machine interne n'a
-besoin d'être joignable depuis internet. **Une seule machine détient les jetons de l'API DNS**, l'autorité de
-signature. Les autres lui envoient une demande de signature.
+Les autres machines envoient leur demande de signature à la machine des certificats, qui commande le certificat pour
+elles.
 
 ```mermaid
 sequenceDiagram
     participant H as Machine
-    participant C as Autorité de signature
+    participant C as Machine des certificats
     participant L as Let's Encrypt
-    participant O as API DNS du domaine
     H->>H: génère sa clé (EC P-256) et sa demande de signature
     H->>C: SSH, demande sur l'entrée standard
     Note over C: clé SSH limitée : adresse de la machine,<br/>commande forcée avec le seul nom autorisé
     C->>C: vérifie que la demande ne porte que ce nom
-    C->>L: commande ACME
-    L-->>C: défi DNS-01
-    C->>O: publie l'enregistrement TXT
+    C->>L: commande ACME, défi DNS
     L-->>C: certificat signé
     C-->>H: certificat et chaîne sur la sortie standard
     H->>H: installe, recharge le service
 ```
 
-- **Une clé SSH par machine** sur l'autorité de signature, avec `restrict`, `from=` (l'adresse de la machine) et
-  `command=` (le script de signature et le nom exact autorisé) : une machine ne peut faire signer que son propre nom.
-- **Pare-feu local** : l'autorité de signature n'accepte que les machines autorisées à faire signer.
+- **Une clé SSH par machine** sur la machine des certificats, avec `restrict`, `from=` et `command=` : une machine ne
+  peut faire signer que son propre nom.
+- **Chaque renouvellement produit une nouvelle clé** : une clé compromise ne survit pas au certificat suivant.
+- **En cas d'échec, le certificat en place est gardé** et un nouvel essai a lieu au passage suivant ; l'alerte
+  d'échéance reste le filet de sécurité.
 - **Clé du certificat en EC P-256**, jamais Ed25519 : Let's Encrypt la refuse pour un certificat serveur.
-
-### Renouvellement
-
-```mermaid
-flowchart LR
-    T["minuteur<br/>sur la machine"] --> Q{"expire dans<br/>moins de 30 jours ?"}
-    Q -- non --> F["rien à faire"]
-    Q -- oui --> K["nouvelle clé<br/>et demande de signature"]
-    K --> S["SSH vers<br/>l'autorité de signature"]
-    S --> V{"chaîne reçue<br/>et valide ?"}
-    V -- oui --> I["installe,<br/>recharge à chaud"]
-    V -- non --> A["garde le certificat en place,<br/>retour à l'ancienne paire,<br/>nouvel essai au passage suivant"]
-```
-
-Chaque renouvellement produit une nouvelle clé : une clé compromise ne survit pas au certificat suivant. Une alerte
-d'échéance reste en filet de sécurité, avec plusieurs semaines de marge, pour une panne silencieuse du renouvellement.
-
-## Entre services : des certificats de quelques jours
-
-Les services internes se parlent en **TLS mutuel**, avec des certificats émis par la PKI du coffre à secrets (OpenBao) :
-
-- **Durée de quelques jours** : un certificat volé expire vite, sans liste de révocation à tenir.
-- **Chaque service s'authentifie** auprès du coffre avec son propre identifiant de machine, et n'obtient que les noms
-  qui le concernent.
-- **Renouvellement automatique** bien avant l'échéance ; une panne du coffre laisse plusieurs jours pour réagir avant
-  qu'un certificat n'expire.
